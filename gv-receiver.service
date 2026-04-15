@@ -1,0 +1,15 @@
+[Unit]
+Description=Trackclass (GeoVision SendAlarmData receiver)
+After=network.target
+
+[Service]
+Type=simple
+Environment=GV_RECEIVER_SCHEDULE_TZ=Europe/Dublin
+Environment=GV_RECEIVER_LISTEN=0.0.0.0
+ExecStart=/usr/bin/python3 /opt/gv-receiver/app.py
+WorkingDirectory=/opt/gv-receiver
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target
