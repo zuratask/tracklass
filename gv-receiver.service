@@ -1,5 +1,5 @@
 [Unit]
-Description=Trackclass (GeoVision SendAlarmData receiver)
+Description=tracklass (GeoVision SendAlarmData receiver)
 After=network.target
 
 [Service]

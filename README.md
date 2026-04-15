@@ -1,4 +1,4 @@
-# Trackclass
+# tracklass
 
 GeoVision HTTP alarm receiver (`/SendAlarmData`) with people counting, class schedule cards, live attendance, and saved session rows.
 
