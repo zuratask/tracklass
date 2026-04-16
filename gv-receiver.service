@@ -6,6 +6,10 @@ After=network.target
 Type=simple
 Environment=GV_RECEIVER_SCHEDULE_TZ=Europe/Dublin
 Environment=GV_RECEIVER_LISTEN=0.0.0.0
+# Optional: SQLite path for user auth (default auth.db beside state.json). See README / docs/API_V1.md.
+# Environment=GV_RECEIVER_AUTH_DB_PATH=/var/lib/tracklass/auth.db
+# Optional: require X-GV-Receiver-Mutation-Token on POST /api/class and POST /api/attendance (see README).
+# Environment=GV_RECEIVER_MUTATION_TOKEN=replace-with-long-random-secret
 ExecStart=/usr/bin/python3 /opt/gv-receiver/app.py
 WorkingDirectory=/opt/gv-receiver
 Restart=on-failure

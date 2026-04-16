@@ -1,0 +1,154 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1"/>
+  <title>Sign in — tracklass</title>
+  <style>
+    :root {
+      --bg: #0e1014;
+      --card: #161a22;
+      --text: #eceef3;
+      --muted: #9aa3b2;
+      --accent: #6eb0ff;
+      --danger: #f59b8b;
+      --radius: 14px;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      padding: 1.5rem;
+      font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      color: var(--text);
+      background: linear-gradient(168deg, var(--bg) 0%, #12151c 100%);
+    }
+    .card {
+      width: 100%;
+      max-width: 22rem;
+      padding: 1.75rem;
+      background: var(--card);
+      border-radius: var(--radius);
+      box-shadow: 0 4px 24px rgba(0,0,0,0.35), 0 0 0 1px rgba(255,255,255,0.06) inset;
+    }
+    h1 { margin: 0 0 0.25rem 0; font-size: 1.25rem; font-weight: 650; }
+    p.sub { margin: 0 0 1.25rem 0; font-size: 0.875rem; color: var(--muted); line-height: 1.4; }
+    label { display: block; font-size: 0.8rem; color: var(--muted); margin-bottom: 0.35rem; }
+    input {
+      width: 100%;
+      margin-bottom: 1rem;
+      padding: 0.55rem 0.65rem;
+      border-radius: 8px;
+      border: 1px solid rgba(255,255,255,0.12);
+      background: rgba(0,0,0,0.2);
+      color: var(--text);
+      font-size: 1rem;
+    }
+    input:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
+    button[type="submit"] {
+      width: 100%;
+      margin-top: 0.25rem;
+      padding: 0.65rem 1rem;
+      border: none;
+      border-radius: 8px;
+      background: var(--accent);
+      color: #0a0c10;
+      font-weight: 600;
+      font-size: 0.95rem;
+      cursor: pointer;
+    }
+    button[type="submit"]:disabled { opacity: 0.55; cursor: not-allowed; }
+    .err {
+      margin: 0 0 1rem 0;
+      padding: 0.5rem 0.65rem;
+      border-radius: 8px;
+      font-size: 0.85rem;
+      background: rgba(245, 155, 139, 0.12);
+      color: var(--danger);
+      display: none;
+    }
+    .err.show { display: block; }
+    .info {
+      margin: 0 0 1rem 0;
+      padding: 0.5rem 0.65rem;
+      border-radius: 8px;
+      font-size: 0.85rem;
+      background: rgba(110, 176, 255, 0.12);
+      color: var(--accent);
+      display: none;
+    }
+    .info.show { display: block; }
+    .foot { margin-top: 1.25rem; font-size: 0.8rem; color: var(--muted); }
+    .foot a { color: var(--accent); }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>Sign in</h1>
+    <p class="sub">Use your tracklass account. Tokens stay in this browser tab until you log out.</p>
+    <p id="pwchanged" class="info" role="status"></p>
+    <p id="err" class="err" role="alert"></p>
+    <form id="f" method="post" action="#">
+      <label for="email">Email</label>
+      <input id="email" name="email" type="email" autocomplete="username" required/>
+      <label for="password">Password</label>
+      <input id="password" name="password" type="password" autocomplete="current-password" required/>
+      <button type="submit" id="btn">Sign in</button>
+    </form>
+    <p class="foot">Public room dashboard (no login): <a href="/">/</a></p>
+  </div>
+  <script src="/static/auth_ui.js"></script>
+  <script>
+    (function () {
+      var form = document.getElementById("f");
+      var err = document.getElementById("err");
+      var btn = document.getElementById("btn");
+      var pwBanner = document.getElementById("pwchanged");
+      if (pwBanner && /(?:^|[?&])pwchanged=1(?:&|$)/.test(window.location.search || "")) {
+        pwBanner.textContent =
+          "Password updated. All other sessions were signed out — sign in with your new password.";
+        pwBanner.classList.add("show");
+      }
+      function showErr(code) {
+        err.textContent = code ? String(code) : "Sign-in failed.";
+        err.classList.add("show");
+      }
+      function hideErr() {
+        err.classList.remove("show");
+        err.textContent = "";
+      }
+      form.addEventListener("submit", function (ev) {
+        ev.preventDefault();
+        hideErr();
+        var email = (document.getElementById("email").value || "").trim();
+        var password = document.getElementById("password").value || "";
+        btn.disabled = true;
+        fetch("/api/v1/auth/login", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ email: email, password: password }),
+        })
+          .then(function (r) {
+            return r.json().then(function (j) {
+              if (j && j.ok && j.data && GVAuth.saveFromLoginData(j.data)) {
+                window.location.href = "/app";
+                return;
+              }
+              var code = (j && j.error && j.error.code) || "invalid_credentials";
+              showErr(code);
+            });
+          })
+          .catch(function () {
+            showErr("network_error");
+          })
+          .then(function () {
+            btn.disabled = false;
+          });
+      });
+    })();
+  </script>
+</body>
+</html>

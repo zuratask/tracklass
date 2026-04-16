@@ -3,5 +3,6 @@ __pycache__/
 state.json
 post.log
 attendance_log.jsonl
+auth.db
 .env
 *.swp

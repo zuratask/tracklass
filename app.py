@@ -4,78 +4,23 @@ from __future__ import annotations
 
 import html
 import json
-import os
-import re
-import secrets
 import time
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from threading import Lock, Thread
+from threading import Thread
 from urllib.parse import parse_qs, urlparse
-from zoneinfo import ZoneInfo
 
-SCHEDULE_TZ_ENV = "GV_RECEIVER_SCHEDULE_TZ"
+import api
+import attendance
+import auth_service
+import config
+import handlers
+import parse_gv
+import schedule
+import state_store
 
-LISTEN = (os.environ.get("GV_RECEIVER_LISTEN") or "127.0.0.1").strip() or "127.0.0.1"
-try:
-    PORT = int((os.environ.get("GV_RECEIVER_PORT") or "8765").strip())
-except ValueError:
-    PORT = 8765
-STATE_PATH = "/opt/gv-receiver/state.json"
-LOG_PATH = "/opt/gv-receiver/post.log"
-ATTENDANCE_LOG_PATH = "/opt/gv-receiver/attendance_log.jsonl"
-
-# PASSLINECOUNT (long-polling style examples)
-RE_ENTER_P = re.compile(r"<enterPersonCount[^>]*>(\d+)</enterPersonCount>", re.I)
-RE_LEAVE_P = re.compile(r"<leavePersonCount[^>]*>(\d+)</leavePersonCount>", re.I)
-RE_EXIST_P = re.compile(r"<existPersonCount[^>]*>(\d+)</existPersonCount>", re.I)
-
-# GetPassLineCountStatistics-style (entrance/exit/stay + person)
-RE_ENTRANCE_PERSON = re.compile(
-    r"<entranceCount[^>]*>\s*<person[^>]*>(\d+)</person>", re.I | re.S
-)
-RE_EXIT_PERSON = re.compile(
-    r"<exitCount[^>]*>\s*<person[^>]*>(\d+)</person>", re.I | re.S
-)
-RE_STAY_PERSON = re.compile(
-    r"<stayCount[^>]*>\s*<person[^>]*>(\d+)</person>", re.I | re.S
-)
-
-# CPC people counting (cross in/out)
-RE_CROSS_IN = re.compile(r"<crossInNumber[^>]*>(\d+)</crossInNumber>", re.I)
-RE_CROSS_OUT = re.compile(r"<crossOutNumber[^>]*>(\d+)</crossOutNumber>", re.I)
-
-RE_SMART = re.compile(r"<smartType[^>]*>([^<]+)</smartType>", re.I)
-
-_lock = Lock()
-
-_DEFAULT_ATTENDANCE = {
-    "active": False,
-    "started_at": None,
-    "entry0": None,
-    "exit0": None,
-    "baseline_locked": False,
-    "auto_from_class_id": None,
-    "suppress_auto_until_iso": None,
-    "schedule_tick_start": False,
-}
-
-_SCHEDULE_INTERVAL_SEC = 15
-
-
-def _schedule_zone() -> ZoneInfo:
-    """IANA zone for class card windows (default UTC). Set e.g. Europe/Berlin in systemd."""
-    name = (os.environ.get(SCHEDULE_TZ_ENV) or "UTC").strip() or "UTC"
-    try:
-        return ZoneInfo(name)
-    except Exception:
-        return ZoneInfo("UTC")
-
-
-def _schedule_clock_label() -> str:
-    tz = _schedule_zone()
-    now = datetime.now(tz)
-    return f"{now.strftime('%Y-%m-%d %H:%M:%S')} ({tz.key})"
+LISTEN = config.LISTEN
+PORT = config.PORT
 
 
 def _last_post_age_seconds(st: dict) -> int | None:
@@ -91,18 +36,6 @@ def _last_post_age_seconds(st: dict) -> int | None:
         return None
 
 
-def _ensure_attendance(data: dict) -> dict:
-    a = data.get("attendance")
-    if not isinstance(a, dict):
-        data["attendance"] = dict(_DEFAULT_ATTENDANCE)
-    else:
-        for k, v in _DEFAULT_ATTENDANCE.items():
-            if k not in a:
-                a[k] = v
-        data["attendance"] = a
-    return data
-
-
 def _ensure_classes(data: dict) -> dict:
     c = data.get("classes")
     if not isinstance(c, list):
@@ -110,27 +43,9 @@ def _ensure_classes(data: dict) -> dict:
     return data
 
 
-def _parse_class_time(s: str | None, tz: ZoneInfo) -> datetime | None:
-    """Parse class card time as wall clock in tz (same idea as HTML datetime-local)."""
-    if not s or not isinstance(s, str):
-        return None
-    s = s.strip()
-    if len(s) == 16 and s[10] == "T":
-        s = s + ":00"
-    try:
-        dt = datetime.fromisoformat(s)
-    except ValueError:
-        return None
-    if dt.tzinfo is not None:
-        return dt.astimezone(tz)
-    return dt.replace(tzinfo=tz)
-
-
 def _load() -> dict:
-    try:
-        with open(STATE_PATH, encoding="utf-8") as f:
-            data = json.load(f)
-    except OSError:
+    data = state_store.read_state_json()
+    if data is None:
         data = {
             "entry": None,
             "exit": None,
@@ -141,138 +56,39 @@ def _load() -> dict:
             "last_parse": None,
             "classes": [],
         }
-    return _ensure_classes(_ensure_attendance(data))
+    return _ensure_classes(attendance.ensure_attendance(data))
 
 
 def _class_id_exists(cur: dict, cid: str) -> bool:
-    cid = str(cid).strip()
-    if not cid:
-        return False
-    for c in cur.get("classes") or []:
-        if str(c.get("id")) == cid:
-            return True
-    return False
+    return attendance.class_id_exists(cur, cid)
 
 
 def _attendance_start(
     auto_class_id: str | None = None, *, from_scheduler: bool = False
 ) -> None:
-    cur = _load()
-    att = cur["attendance"]
-    att["active"] = True
-    att["started_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-    att["baseline_locked"] = False
-    att["entry0"] = None
-    att["exit0"] = None
-    att["schedule_tick_start"] = bool(from_scheduler)
-    if auto_class_id:
-        att["auto_from_class_id"] = str(auto_class_id)
-    else:
-        att["auto_from_class_id"] = None
-        att["suppress_auto_until_iso"] = None
-    if cur.get("entry") is not None and cur.get("exit") is not None:
-        att["entry0"] = cur["entry"]
-        att["exit0"] = cur["exit"]
-        att["baseline_locked"] = True
-    _save(cur)
+    attendance.attendance_start(
+        _load, _save, auto_class_id, from_scheduler=from_scheduler
+    )
 
 
 def _append_attendance_record(rec: dict) -> None:
-    line = json.dumps(rec, ensure_ascii=True) + "\n"
-    try:
-        with open(ATTENDANCE_LOG_PATH, "a", encoding="utf-8") as f:
-            f.write(line)
-    except OSError:
-        pass
+    state_store.append_attendance_record(rec)
 
 
 def _read_attendance_history(limit: int = 25) -> list[dict]:
-    try:
-        with open(ATTENDANCE_LOG_PATH, encoding="utf-8") as f:
-            lines = [ln.strip() for ln in f if ln.strip()]
-    except OSError:
-        return []
-    rows: list[dict] = []
-    for ln in lines[-limit:]:
-        try:
-            rows.append(json.loads(ln))
-        except json.JSONDecodeError:
-            continue
-    rows.reverse()
-    return rows
+    return state_store.read_attendance_history(limit)
 
 
 def _attendance_end() -> None:
-    cur = _load()
-    att = cur.get("attendance") or {}
-    aid = att.get("auto_from_class_id")
-    suppress_after: str | None = None
-    class_name: str | None = None
-    class_id_out: str | None = None
-    if aid:
-        for c in cur.get("classes") or []:
-            if str(c.get("id")) == str(aid):
-                class_id_out = str(aid)
-                cn = str(c.get("name") or "").strip()
-                class_name = cn or None
-                et = c.get("end_time")
-                if et:
-                    suppress_after = str(et)[:120]
-                break
-    if att.get("active"):
-        pr, arr, dep = _class_attendance_display(cur)
-        rec: dict = {
-            "ended_at": datetime.now(timezone.utc).strftime(
-                "%Y-%m-%d %H:%M:%S UTC"
-            ),
-            "started_at": att.get("started_at"),
-            "present": pr,
-            "arrived": arr,
-            "departed": dep,
-            "attended": arr,
-            "entry": cur.get("entry"),
-            "exit": cur.get("exit"),
-            "stay": cur.get("stay"),
-            "auto_schedule": bool(aid),
-        }
-        if class_name:
-            rec["class_name"] = class_name
-        if class_id_out:
-            rec["class_id"] = class_id_out
-        _append_attendance_record(rec)
-    cur["attendance"] = dict(_DEFAULT_ATTENDANCE)
-    if suppress_after:
-        cur["attendance"]["suppress_auto_until_iso"] = suppress_after
-    _save(cur)
+    attendance.attendance_end(_load, _save)
 
 
 def _attendance_try_lock_baseline(cur: dict) -> None:
-    att = cur.get("attendance")
-    if not att or not att.get("active") or att.get("baseline_locked"):
-        return
-    if cur.get("entry") is None or cur.get("exit") is None:
-        return
-    att["entry0"] = cur["entry"]
-    att["exit0"] = cur["exit"]
-    att["baseline_locked"] = True
+    attendance.try_lock_baseline(cur)
 
 
 def _class_attendance_display(st: dict) -> tuple[str, str, str]:
-    """(present, arrived_session, departed_session) for the live class row only (not Room card)."""
-    att = st.get("attendance") or {}
-    e, x, s = st.get("entry"), st.get("exit"), st.get("stay")
-    if not att.get("active"):
-        return "—", "—", "—"
-    present = "—" if s is None else str(s)
-    if not att.get("baseline_locked"):
-        return present, "…", "…"
-    if e is None or x is None:
-        return present, "—", "—"
-    e0 = att.get("entry0")
-    x0 = att.get("exit0")
-    if e0 is None or x0 is None:
-        return present, "—", "—"
-    return present, str(max(0, int(e) - int(e0))), str(max(0, int(x) - int(x0)))
+    return attendance.class_attendance_display(st)
 
 
 def _build_poll_state() -> dict:
@@ -281,7 +97,7 @@ def _build_poll_state() -> dict:
     st = _load()
     pr, arr, dep = _class_attendance_display(st)
     att = st.get("attendance") or {}
-    tz = _schedule_zone()
+    tz = schedule.schedule_zone()
     nowz = datetime.now(tz)
     post_age = _last_post_age_seconds(st)
     stale = post_age is None or post_age > 120
@@ -317,107 +133,15 @@ def _build_poll_state() -> dict:
 
 
 def _save(data: dict) -> None:
-    with _lock:
-        with open(STATE_PATH, "w", encoding="utf-8") as f:
-            json.dump(data, f)
+    state_store.write_state_json(data)
 
 
 def _append_log(line: str) -> None:
-    line = line.replace("\r", " ").replace("\n", " ")[:8192]
-    try:
-        with open(LOG_PATH, "a", encoding="utf-8") as f:
-            f.write(line + "\n")
-    except OSError:
-        pass
+    state_store.append_post_log(line)
 
 
 def _schedule_tick() -> None:
-    """Auto Start class / End class from scheduled class cards (wall clock in SCHEDULE_TZ)."""
-    tz = _schedule_zone()
-    now = datetime.now(tz)
-    cur = _load()
-    att = cur.get("attendance") or {}
-    changed = False
-
-    sup = att.get("suppress_auto_until_iso")
-    if sup:
-        sdt = _parse_class_time(sup, tz)
-        if sdt and now >= sdt:
-            att["suppress_auto_until_iso"] = None
-            changed = True
-    if changed:
-        cur["attendance"] = att
-        _save(cur)
-        cur = _load()
-        att = cur.get("attendance") or {}
-
-    if att.get("active") and att.get("auto_from_class_id"):
-        aid = att["auto_from_class_id"]
-        found: dict | None = None
-        for c in cur.get("classes") or []:
-            if str(c.get("id")) == str(aid):
-                found = c
-                break
-        if found:
-            te = _parse_class_time(found.get("end_time"), tz)
-            if te and now >= te:
-                _append_log(
-                    f"{datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')} "
-                    f"schedule_auto_end class_id={aid}"
-                )
-                _attendance_end()
-            elif not te:
-                _append_log(
-                    f"{datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')} "
-                    f"schedule_skip_end_bad_end_time class_id={aid} end={found.get('end_time')!r}"
-                )
-                return
-            else:
-                return
-        else:
-            _append_log(
-                f"{datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')} "
-                f"schedule_auto_end_missing_class class_id={aid}"
-            )
-            _attendance_end()
-        cur = _load()
-        att = cur.get("attendance") or {}
-        if att.get("active"):
-            return
-
-    cur = _load()
-    att = cur.get("attendance") or {}
-    now = datetime.now(tz)
-    if att.get("active"):
-        return
-
-    if att.get("suppress_auto_until_iso"):
-        sdt = _parse_class_time(att["suppress_auto_until_iso"], tz)
-        if sdt and now < sdt:
-            return
-
-    far = datetime(9999, 12, 31, tzinfo=tz)
-    classes = list(cur.get("classes") or [])
-    classes.sort(
-        key=lambda c: (
-            _parse_class_time(c.get("start_time"), tz) or far,
-            str(c.get("id") or ""),
-        )
-    )
-    for c in classes:
-        ts = _parse_class_time(c.get("start_time"), tz)
-        te = _parse_class_time(c.get("end_time"), tz)
-        if not ts or not te:
-            continue
-        if ts <= now < te:
-            cid = str(c.get("id") or "")
-            if cid:
-                _append_log(
-                    f"{datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')} "
-                    f"schedule_auto_start class_id={cid}"
-                )
-                _attendance_start(cid, from_scheduler=True)
-            break
+    schedule.schedule_tick(_load, _save, _append_log)
 
 
 def _scheduler_loop() -> None:
@@ -426,7 +150,7 @@ def _scheduler_loop() -> None:
             _schedule_tick()
         except Exception as ex:
             print("[schedule]", ex)
-        time.sleep(_SCHEDULE_INTERVAL_SEC)
+        time.sleep(schedule.SCHEDULE_INTERVAL_SEC)
 
 
 def _parse_counts(body: str) -> tuple[bool, str]:
@@ -434,140 +158,277 @@ def _parse_counts(body: str) -> tuple[bool, str]:
     Try several GeoVision XML shapes. Returns (updated_any_counter, reason).
     """
     cur = _load()
-    updated = False
-    reasons: list[str] = []
-
-    m_e = RE_ENTER_P.search(body)
-    m_l = RE_LEAVE_P.search(body)
-    m_x = RE_EXIST_P.search(body)
-    if m_e or m_l or m_x:
-        if m_e:
-            cur["entry"] = int(m_e.group(1))
-        if m_l:
-            cur["exit"] = int(m_l.group(1))
-        if m_x:
-            cur["stay"] = int(m_x.group(1))
-        updated = True
-        reasons.append("enterPersonCount/leavePersonCount/existPersonCount")
-
-    m1 = RE_ENTRANCE_PERSON.search(body)
-    m2 = RE_EXIT_PERSON.search(body)
-    m3 = RE_STAY_PERSON.search(body)
-    if m1 or m2 or m3:
-        if m1:
-            cur["entry"] = int(m1.group(1))
-        if m2:
-            cur["exit"] = int(m2.group(1))
-        if m3:
-            cur["stay"] = int(m3.group(1))
-        updated = True
-        reasons.append("entranceCount/exitCount/stayCount person")
-
-    ci = RE_CROSS_IN.search(body)
-    co = RE_CROSS_OUT.search(body)
-    if ci or co:
-        if ci:
-            cur["entry"] = int(ci.group(1))
-        if co:
-            cur["exit"] = int(co.group(1))
-        updated = True
-        reasons.append("crossInNumber/crossOutNumber (CPC)")
-
-    sm = RE_SMART.search(body)
-    smart = sm.group(1).strip() if sm else None
-
-    if updated:
+    ok, reason = parse_gv.apply_count_updates(body, cur)
+    if ok:
         _attendance_try_lock_baseline(cur)
         _save(cur)
-        return True, "+".join(reasons) + (f" smart={smart}" if smart else "")
-
-    return False, (f"no_counter_fields smart={smart}" if smart else "no_counter_fields")
+    return ok, reason
 
 
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, fmt, *args):
         print("[%s] %s" % (self.address_string(), fmt % args))
 
-    def _send_json(self, obj: dict) -> None:
+    def _send_json(self, obj: dict, status: int = 200) -> None:
         raw = json.dumps(obj, separators=(",", ":")).encode("utf-8")
-        self.send_response(200)
+        self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Cache-Control", "no-store")
         self.send_header("Content-Length", str(len(raw)))
         self.end_headers()
         self.wfile.write(raw)
 
+    def _mutation_token_allows_request(self) -> bool:
+        if config.mutation_token_required() and not config.verify_mutation_token(
+            self.headers.get("X-GV-Receiver-Mutation-Token")
+        ):
+            self._send_json({"ok": False, "error": "forbidden"}, status=403)
+            return False
+        return True
+
+    def _mutation_token_allows_request_v1(self) -> bool:
+        if config.mutation_token_required() and not config.verify_mutation_token(
+            self.headers.get("X-GV-Receiver-Mutation-Token")
+        ):
+            self._send_json(api.v1_error(code="forbidden"), status=403)
+            return False
+        return True
+
     def _handle_class_post(self) -> None:
         length = int(self.headers.get("Content-Length", "0") or 0)
-        if length > 65536:
+        if length > config.MAX_CLASS_POST_BYTES:
+            self.send_error(413)
+            return
+        if not self._mutation_token_allows_request():
+            return
+        raw = self.rfile.read(length).decode("utf-8", errors="replace") if length else "{}"
+        payload = api.parse_json_object(raw)
+        if payload is None:
+            self._send_json({"ok": False, "error": "bad_json"})
+            return
+        self._send_json(api.post_class_action(payload))
+
+    def _handle_attendance_post(self) -> None:
+        length = int(self.headers.get("Content-Length", "0") or 0)
+        if length > config.MAX_CLASS_POST_BYTES:
+            self.send_error(413)
+            return
+        if not self._mutation_token_allows_request():
+            return
+        raw = self.rfile.read(length).decode("utf-8", errors="replace") if length else "{}"
+        payload = api.parse_json_object(raw)
+        if payload is None:
+            self._send_json({"ok": False, "error": "bad_json"})
+            return
+        self._send_json(api.post_attendance_action(payload))
+
+    def _handle_v1_class_post(self) -> None:
+        user, err, st = auth_service.resolve_authorization_header(
+            self.headers.get("Authorization")
+        )
+        if err:
+            self._send_json(api.v1_error(code=err), status=st)
+            return
+        if not auth_service.role_can_mutate_v1(user["role"]):
+            self._send_json(api.v1_error(code="forbidden"), status=403)
+            return
+        length = int(self.headers.get("Content-Length", "0") or 0)
+        if length > config.MAX_CLASS_POST_BYTES:
+            self.send_error(413)
+            return
+        if not self._mutation_token_allows_request_v1():
+            return
+        raw = self.rfile.read(length).decode("utf-8", errors="replace") if length else "{}"
+        payload = api.parse_json_object(raw)
+        if payload is None:
+            self._send_json(api.v1_error(code="bad_json"))
+            return
+        import audit_log
+
+        leg = api.post_class_action(payload)
+        if leg.get("ok"):
+            audit_log.audit_v1_class(user, payload, leg)
+        body, status = api.v1_response_from_class_legacy(leg)
+        self._send_json(body, status=status)
+
+    def _handle_v1_attendance_post(self) -> None:
+        user, err, st = auth_service.resolve_authorization_header(
+            self.headers.get("Authorization")
+        )
+        if err:
+            self._send_json(api.v1_error(code=err), status=st)
+            return
+        if not auth_service.role_can_mutate_v1(user["role"]):
+            self._send_json(api.v1_error(code="forbidden"), status=403)
+            return
+        length = int(self.headers.get("Content-Length", "0") or 0)
+        if length > config.MAX_CLASS_POST_BYTES:
+            self.send_error(413)
+            return
+        if not self._mutation_token_allows_request_v1():
+            return
+        raw = self.rfile.read(length).decode("utf-8", errors="replace") if length else "{}"
+        payload = api.parse_json_object(raw)
+        if payload is None:
+            self._send_json(api.v1_error(code="bad_json"))
+            return
+        import audit_log
+
+        leg = api.post_attendance_action(payload)
+        if leg.get("ok"):
+            audit_log.audit_v1_attendance(user, payload, leg)
+        body, status = api.v1_response_from_attendance_legacy(leg)
+        self._send_json(body, status=status)
+
+    def _handle_v1_auth_login_post(self) -> None:
+        length = int(self.headers.get("Content-Length", "0") or 0)
+        if length > config.MAX_AUTH_LOGIN_POST_BYTES:
             self.send_error(413)
             return
         raw = self.rfile.read(length).decode("utf-8", errors="replace") if length else "{}"
-        try:
-            payload = json.loads(raw)
-        except json.JSONDecodeError:
-            self._send_json({"ok": False, "error": "bad_json"})
+        payload = api.parse_json_object(raw)
+        if payload is None:
+            self._send_json(api.v1_error(code="bad_json"))
             return
+        client_ip = self.client_address[0] if self.client_address else None
+        body, status = api.post_v1_auth_login(payload, client_ip=client_ip)
+        self._send_json(body, status=status)
 
-        action = str(payload.get("action") or "").strip().lower()
-        cur = _load()
-        classes = cur.get("classes")
-        if not isinstance(classes, list):
-            classes = []
-
-        if action == "create":
-            name = str(payload.get("name") or "").strip()
-            stime = str(payload.get("start_time") or "").strip()
-            etime = str(payload.get("end_time") or "").strip()
-            if not name or not stime or not etime:
-                self._send_json(
-                    {"ok": False, "error": "name_start_and_end_required"}
-                )
-                return
-            if stime >= etime:
-                self._send_json({"ok": False, "error": "end_must_be_after_start"})
-                return
-            entry = {
-                "id": secrets.token_hex(8),
-                "name": name[:200],
-                "start_time": stime[:120],
-                "end_time": etime[:120],
-                "created_at": datetime.now(timezone.utc).strftime(
-                    "%Y-%m-%d %H:%M:%S UTC"
-                ),
-            }
-            classes.append(entry)
-            if len(classes) > 200:
-                classes = classes[-200:]
-            cur["classes"] = classes
-            _save(cur)
-            self._send_json({"ok": True, "classes": classes})
+    def _handle_v1_auth_refresh_post(self) -> None:
+        length = int(self.headers.get("Content-Length", "0") or 0)
+        if length > config.MAX_AUTH_LOGIN_POST_BYTES:
+            self.send_error(413)
             return
-
-        if action == "delete":
-            cid = str(payload.get("id") or "")
-            cur["classes"] = [c for c in classes if str(c.get("id")) != cid]
-            _save(cur)
-            self._send_json({"ok": True, "classes": cur["classes"]})
+        raw = self.rfile.read(length).decode("utf-8", errors="replace") if length else "{}"
+        payload = api.parse_json_object(raw)
+        if payload is None:
+            self._send_json(api.v1_error(code="bad_json"))
             return
+        body, status = api.post_v1_auth_refresh(payload)
+        self._send_json(body, status=status)
 
-        if action == "clear_all":
-            cur["classes"] = []
-            _save(cur)
-            self._send_json({"ok": True, "classes": []})
+    def _handle_v1_auth_logout_post(self) -> None:
+        length = int(self.headers.get("Content-Length", "0") or 0)
+        if length > config.MAX_AUTH_LOGIN_POST_BYTES:
+            self.send_error(413)
             return
+        raw = self.rfile.read(length).decode("utf-8", errors="replace") if length else "{}"
+        payload = api.parse_json_object(raw)
+        if payload is None:
+            self._send_json(api.v1_error(code="bad_json"))
+            return
+        body, status = api.post_v1_auth_logout(payload)
+        self._send_json(body, status=status)
 
-        self._send_json({"ok": False, "error": "unknown_action"})
+    def _handle_v1_auth_change_password_post(self) -> None:
+        length = int(self.headers.get("Content-Length", "0") or 0)
+        if length > config.MAX_AUTH_LOGIN_POST_BYTES:
+            self.send_error(413)
+            return
+        raw = self.rfile.read(length).decode("utf-8", errors="replace") if length else "{}"
+        payload = api.parse_json_object(raw)
+        if payload is None:
+            self._send_json(api.v1_error(code="bad_json"))
+            return
+        body, status = api.post_v1_auth_change_password(
+            self.headers.get("Authorization"), payload
+        )
+        self._send_json(body, status=status)
 
     def do_GET(self):
         pu = urlparse(self.path)
         if pu.path == "/api/poll":
             self._send_json(_build_poll_state())
             return
+        out_audit = api.dispatch_v1_admin_audit(
+            "GET", self.path, self.headers.get("Authorization")
+        )
+        if out_audit is not None:
+            body, status = out_audit
+            self._send_json(body, status=status)
+            return
+        if pu.path == api.ROUTE_V1_ADMIN_USERS or pu.path.startswith(
+            api.ROUTE_V1_ADMIN_USERS + "/"
+        ):
+            out = api.dispatch_v1_admin_users(
+                "GET", pu.path, self.headers.get("Authorization"), None
+            )
+            assert out is not None
+            body, status = out
+            self._send_json(body, status=status)
+            return
+        if pu.path == api.ROUTE_V1_POLL:
+            user, err, st = auth_service.resolve_authorization_header(
+                self.headers.get("Authorization")
+            )
+            if err:
+                self._send_json(api.v1_error(code=err), status=st)
+                return
+            if not auth_service.role_can_read_poll(user["role"]):
+                self._send_json(api.v1_error(code="forbidden"), status=403)
+                return
+            self._send_json(api.v1_poll_response())
+            return
+        if pu.path == "/static/auth_ui.js":
+            raw = handlers._auth_ui_js_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/javascript; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
+        if pu.path == "/static/app_admin.js":
+            raw = handlers._app_admin_js_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/javascript; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
+        if pu.path == "/static/app_ops.js":
+            raw = handlers._app_ops_js_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/javascript; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
+        if pu.path == "/static/account_password.js":
+            raw = handlers._account_password_js_bytes()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/javascript; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
+        if pu.path == "/login":
+            raw = handlers._login_template().encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
+        if pu.path == "/app":
+            raw = handlers.render_app_shell_html().encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+            return
         if pu.path not in ("/", "/index.html"):
             self.send_error(404)
             return
         qs = parse_qs(pu.query)
+        # Deprecated (kept for backward compatibility): mutating attendance via GET query.
+        # Prefer POST /api/attendance with JSON {"action":"start"|"end", ...}.
         att_cmd = (qs.get("attendance") or [None])[0]
         if att_cmd:
             act = att_cmd.strip().lower()
@@ -627,12 +488,21 @@ class Handler(BaseHTTPRequestHandler):
                 saved_cn = html.escape(str(nm).strip())
                 saved_cls_hidden = ""
 
+        if config.mutation_token_required():
+            mutation_meta_line = (
+                '  <meta name="gv-receiver-mutation-token" content="'
+                + html.escape(config.MUTATION_TOKEN, quote=True)
+                + '"/>\n'
+            )
+        else:
+            mutation_meta_line = ""
+
         body = f"""<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="utf-8"/>
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
-  <title>Class attendance</title>
+{mutation_meta_line}  <title>Class attendance</title>
   <style>
     :root {{
       --bg-deep: #0e1014;
@@ -700,7 +570,8 @@ class Handler(BaseHTTPRequestHandler):
       gap: 0.5rem;
       align-items: center;
     }}
-    .attendance-tools a {{
+    .attendance-tools a,
+    .attendance-tools button.att-tool {{
       display: inline-flex;
       align-items: center;
       justify-content: center;
@@ -713,17 +584,22 @@ class Handler(BaseHTTPRequestHandler):
       background: rgba(255, 255, 255, 0.08);
       border: 1px solid var(--stroke);
       transition: background 0.15s ease, transform 0.12s ease;
+      cursor: pointer;
+      font-family: inherit;
     }}
-    .attendance-tools a:hover {{
+    .attendance-tools a:hover,
+    .attendance-tools button.att-tool:hover {{
       background: rgba(255, 255, 255, 0.12);
       transform: translateY(-1px);
     }}
-    .attendance-tools a.end {{
+    .attendance-tools a.end,
+    .attendance-tools button.att-tool.end {{
       background: rgba(245, 155, 139, 0.18);
       border-color: rgba(245, 155, 139, 0.35);
       color: #ffd4cc;
     }}
-    .attendance-tools a.end:hover {{
+    .attendance-tools a.end:hover,
+    .attendance-tools button.att-tool.end:hover {{
       background: rgba(245, 155, 139, 0.28);
     }}
     .schedule-clock-banner {{
@@ -1135,6 +1011,7 @@ class Handler(BaseHTTPRequestHandler):
       background: linear-gradient(135deg, #9ec5fe 0%, #6ea8fe 100%);
       border: 1px solid rgba(0, 0, 0, 0.08);
       font-family: inherit;
+      cursor: pointer;
     }}
     .card-user-class .btn-start-class:hover {{ filter: brightness(1.05); }}
     .card-user-class .btn-start-class.disabled {{
@@ -1206,11 +1083,11 @@ class Handler(BaseHTTPRequestHandler):
       <p class="sub">Room totals from the camera · live session deltas · last saved row when a class ends.</p>
     </div>
     <div class="attendance-tools">
-      <a href="/?attendance=start">Start class</a>
-      <a class="end" href="/?attendance=end">End class</a>
+      <button type="button" class="att-tool" id="btn-att-start">Start class</button>
+      <button type="button" class="att-tool end" id="btn-att-end">End class</button>
     </div>
   </header>
-  <p class="schedule-clock-banner" id="schedule-clock-banner">Times on class cards use this clock: <strong id="schedule-clock-text">{html.escape(_schedule_clock_label())}</strong></p>
+  <p class="schedule-clock-banner" id="schedule-clock-banner">Times on class cards use this clock: <strong id="schedule-clock-text">{html.escape(schedule.clock_label())}</strong></p>
   <p id="camera-stale-warn" class="camera-stale-warn" hidden></p>
   <p id="schedule-auto-hint" class="schedule-hint" hidden></p>
   <section class="class-builder" aria-label="Create a scheduled class">
@@ -1267,6 +1144,36 @@ class Handler(BaseHTTPRequestHandler):
 <script>
 (function () {{
   var pollMs = 1000;
+  function classApiHeaders() {{
+    var h = {{ "Content-Type": "application/json" }};
+    var m = document.querySelector('meta[name="gv-receiver-mutation-token"]');
+    if (m && m.getAttribute("content")) {{
+      h["X-GV-Receiver-Mutation-Token"] = m.getAttribute("content");
+    }}
+    return h;
+  }}
+  function postAttendance(action, classId) {{
+    var body = {{ action: action }};
+    if (classId) body.class_id = classId;
+    fetch("/api/attendance", {{
+      method: "POST",
+      headers: classApiHeaders(),
+      body: JSON.stringify(body),
+    }})
+      .then(function (r) {{
+        return r.json().then(function (j) {{
+          if (!r.ok) {{
+            if (j && j.error === "forbidden")
+              window.alert("Not authorized to change attendance.");
+            return;
+          }}
+          if (j && j.ok) tick();
+        }});
+      }})
+      .catch(function () {{
+        window.alert("Attendance request failed.");
+      }});
+  }}
   function sym(v) {{ return v === null || v === undefined ? "—" : String(v); }}
   function setTotals(prefix, t) {{
     var e = document.getElementById(prefix + "-entry");
@@ -1422,9 +1329,10 @@ class Handler(BaseHTTPRequestHandler):
       var act = document.createElement("div");
       act.className = "card-user-actions";
       if (!sessionActive && idv) {{
-        var sta = document.createElement("a");
+        var sta = document.createElement("button");
+        sta.type = "button";
         sta.className = "btn-start-class";
-        sta.href = "/?attendance=start&class_id=" + encodeURIComponent(idv);
+        sta.setAttribute("data-class-id", idv);
         sta.textContent = "Start now";
         act.appendChild(sta);
       }} else if (sessionActive && idv) {{
@@ -1596,16 +1504,30 @@ class Handler(BaseHTTPRequestHandler):
   if (ucWrap) {{
     ucWrap.addEventListener("click", function (ev) {{
       var t = ev.target;
-      if (!t || !t.classList || !t.classList.contains("btn-del-class")) return;
+      if (!t || !t.classList) return;
+      if (t.classList.contains("btn-start-class") && !t.classList.contains("disabled")) {{
+        var cid = t.getAttribute("data-class-id");
+        if (cid) postAttendance("start", cid);
+        return;
+      }}
+      if (!t.classList.contains("btn-del-class")) return;
       var id = t.getAttribute("data-id");
       if (!id) return;
       fetch("/api/class", {{
         method: "POST",
-        headers: {{ "Content-Type": "application/json" }},
+        headers: classApiHeaders(),
         body: JSON.stringify({{ action: "delete", id: id }}),
       }})
-        .then(function (r) {{ return r.json(); }})
-        .then(function (j) {{ if (j && j.ok) tick(); }});
+        .then(function (r) {{
+          return r.json().then(function (j) {{
+            if (!r.ok) {{
+              if (j && j.error === "forbidden")
+                window.alert("Not authorized to change class data.");
+              return;
+            }}
+            if (j && j.ok) tick();
+          }});
+        }});
     }});
   }}
   var btnAdd = document.getElementById("btn-add-class");
@@ -1628,7 +1550,7 @@ class Handler(BaseHTTPRequestHandler):
       }}
       fetch("/api/class", {{
         method: "POST",
-        headers: {{ "Content-Type": "application/json" }},
+        headers: classApiHeaders(),
         body: JSON.stringify({{
           action: "create",
           name: name,
@@ -1636,21 +1558,27 @@ class Handler(BaseHTTPRequestHandler):
           end_time: timeEnd,
         }}),
       }})
-        .then(function (r) {{ return r.json(); }})
-        .then(function (j) {{
-          if (j && j.ok) {{
-            n.value = "";
-            tm.value = "";
-            tmEnd.value = "";
-            tick();
-          }} else {{
-            var err = (j && j.error) || "Could not save class.";
-            if (err === "end_must_be_after_start")
-              err = "End time must be after start time.";
-            if (err === "name_start_and_end_required")
-              err = "Name, start, and end are required.";
-            window.alert(err);
-          }}
+        .then(function (r) {{
+          return r.json().then(function (j) {{
+            if (!r.ok) {{
+              if (j && j.error === "forbidden")
+                window.alert("Not authorized to change class data.");
+              return;
+            }}
+            if (j && j.ok) {{
+              n.value = "";
+              tm.value = "";
+              tmEnd.value = "";
+              tick();
+            }} else {{
+              var err = (j && j.error) || "Could not save class.";
+              if (err === "end_must_be_after_start")
+                err = "End time must be after start time.";
+              if (err === "name_start_and_end_required")
+                err = "Name, start, and end are required.";
+              window.alert(err);
+            }}
+          }});
         }})
         .catch(function () {{ window.alert("Could not save class."); }});
     }});
@@ -1661,17 +1589,27 @@ class Handler(BaseHTTPRequestHandler):
       if (!window.confirm("Remove every saved class card? This cannot be undone.")) return;
       fetch("/api/class", {{
         method: "POST",
-        headers: {{ "Content-Type": "application/json" }},
+        headers: classApiHeaders(),
         body: JSON.stringify({{ action: "clear_all" }}),
       }})
-        .then(function (r) {{ return r.json(); }})
-        .then(function (j) {{
-          if (j && j.ok) tick();
-          else window.alert((j && j.error) || "Could not clear.");
+        .then(function (r) {{
+          return r.json().then(function (j) {{
+            if (!r.ok) {{
+              if (j && j.error === "forbidden")
+                window.alert("Not authorized to change class data.");
+              return;
+            }}
+            if (j && j.ok) tick();
+            else window.alert((j && j.error) || "Could not clear.");
+          }});
         }})
         .catch(function () {{ window.alert("Could not clear."); }});
     }});
   }}
+  var btnAttStart = document.getElementById("btn-att-start");
+  var btnAttEnd = document.getElementById("btn-att-end");
+  if (btnAttStart) btnAttStart.addEventListener("click", function () {{ postAttendance("start", ""); }});
+  if (btnAttEnd) btnAttEnd.addEventListener("click", function () {{ postAttendance("end", ""); }});
   setInterval(tick, pollMs);
   tick();
 }})();
@@ -1688,21 +1626,60 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         pu = urlparse(self.path)
-        if pu.path == "/api/class":
+        if pu.path == api.ROUTE_V1_ADMIN_USERS or pu.path.startswith(
+            api.ROUTE_V1_ADMIN_USERS + "/"
+        ):
+            length = int(self.headers.get("Content-Length", "0") or 0)
+            if length > config.MAX_CLASS_POST_BYTES:
+                self.send_error(413)
+                return
+            raw = self.rfile.read(length).decode("utf-8", errors="replace") if length else "{}"
+            payload = api.parse_json_object(raw)
+            if payload is None:
+                self._send_json(api.v1_error(code="bad_json"))
+                return
+            out = api.dispatch_v1_admin_users(
+                "POST", pu.path, self.headers.get("Authorization"), payload
+            )
+            assert out is not None
+            body, status = out
+            self._send_json(body, status=status)
+            return
+        if pu.path == api.ROUTE_V1_AUTH_REFRESH:
+            self._handle_v1_auth_refresh_post()
+            return
+        if pu.path == api.ROUTE_V1_AUTH_LOGOUT:
+            self._handle_v1_auth_logout_post()
+            return
+        if pu.path == api.ROUTE_V1_AUTH_CHANGE_PASSWORD:
+            self._handle_v1_auth_change_password_post()
+            return
+        if pu.path == api.ROUTE_V1_AUTH_LOGIN:
+            self._handle_v1_auth_login_post()
+            return
+        if pu.path == api.ROUTE_V1_ATTENDANCE:
+            self._handle_v1_attendance_post()
+            return
+        if pu.path == api.ROUTE_V1_CLASS:
+            self._handle_v1_class_post()
+            return
+        if pu.path == api.ROUTE_ATTENDANCE:
+            self._handle_attendance_post()
+            return
+        if pu.path == api.ROUTE_CLASS:
             self._handle_class_post()
             return
         if pu.path != "/SendAlarmData" and not pu.path.startswith("/SendAlarmData?"):
             self.send_error(404)
             return
         length = int(self.headers.get("Content-Length", "0") or 0)
-        if length > 32 * 1024 * 1024:
+        if length > config.MAX_ALARM_POST_BYTES:
             self.send_error(413)
             return
         body = self.rfile.read(length).decode("utf-8", errors="replace") if length else ""
 
         now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
-        sm = RE_SMART.search(body)
-        smart = sm.group(1).strip() if sm else "?"
+        smart = parse_gv.smart_label(body)
         ok, reason = _parse_counts(body)
 
         st = _load()
@@ -1726,11 +1703,7 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     _save(_load())
-    try:
-        with open(ATTENDANCE_LOG_PATH, "a", encoding="utf-8"):
-            pass
-    except OSError:
-        pass
+    state_store.touch_attendance_log()
     # post.log is only written on POST; create it at startup so `tail -f` works.
     now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
     _append_log(f"{now} len=0 smart=- parsed=no listener_started :: (no body)")

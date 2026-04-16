@@ -1,0 +1,543 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"/>
+  <meta name="viewport" content="width=device-width, initial-scale=1"/>
+  __MUTATION_TOKEN_META__
+  <title>Dashboard — tracklass</title>
+  <style>
+    :root {
+      --bg: #0e1014;
+      --bar: #161a22;
+      --panel: rgba(22, 26, 34, 0.9);
+      --text: #eceef3;
+      --muted: #9aa3b2;
+      --accent: #6eb0ff;
+      --ok: #8be4c8;
+      --err: #f59b8b;
+      --radius: 14px;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      min-height: 100vh;
+      font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      color: var(--text);
+      background: linear-gradient(168deg, var(--bg) 0%, #12151c 100%);
+    }
+    header {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      justify-content: space-between;
+      gap: 1rem 1.5rem;
+      padding: 0.9rem 1.35rem;
+      background: var(--bar);
+      border-bottom: 1px solid rgba(255,255,255,0.08);
+    }
+    .header-brand h1 {
+      margin: 0;
+      font-size: 1.15rem;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+    }
+    .header-brand .tagline {
+      margin: 0.2rem 0 0 0;
+      font-size: 0.78rem;
+      color: var(--muted);
+      text-transform: uppercase;
+      letter-spacing: 0.06em;
+    }
+    .header-user {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 0.5rem 0.75rem;
+      flex: 1;
+      justify-content: center;
+      min-width: 12rem;
+    }
+    .header-user .hi-label {
+      font-size: 0.75rem;
+      color: var(--muted);
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+    .header-user .email {
+      font-weight: 600;
+      font-size: 0.95rem;
+    }
+    .badge-role {
+      display: inline-block;
+      padding: 0.2rem 0.55rem;
+      border-radius: 999px;
+      font-size: 0.75rem;
+      font-weight: 600;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+      background: rgba(110, 176, 255, 0.15);
+      color: var(--accent);
+      border: 1px solid rgba(110, 176, 255, 0.35);
+    }
+    button.logout {
+      padding: 0.5rem 1.05rem;
+      border-radius: 8px;
+      border: 1px solid rgba(255,255,255,0.14);
+      background: transparent;
+      color: var(--text);
+      font-size: 0.875rem;
+      cursor: pointer;
+      flex-shrink: 0;
+    }
+    button.logout:hover { border-color: var(--accent); color: var(--accent); }
+    .live-kv {
+      display: grid;
+      grid-template-columns: 8rem 1fr;
+      gap: 0.35rem 1rem;
+      font-size: 0.9rem;
+      margin: 0.75rem 0 1rem 0;
+    }
+    .live-kv dt { color: var(--muted); margin: 0; font-weight: 500; }
+    .live-kv dd { margin: 0; font-weight: 500; }
+    .live-sub { font-size: 0.8rem; color: var(--muted); margin: 0.25rem 0 0.5rem 0; }
+    .ops-row {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 0.5rem;
+      align-items: center;
+      margin-top: 0.75rem;
+    }
+    .hint { font-size: 0.8rem; color: var(--muted); margin-top: 0.5rem; }
+    .viewer-note { font-size: 0.85rem; color: var(--muted); margin-bottom: 0.75rem; }
+    main {
+      max-width: 56rem;
+      margin: 0 auto;
+      padding: 1.75rem 1.25rem 2.5rem;
+      display: flex;
+      flex-direction: column;
+      gap: 1.25rem;
+    }
+    .panel {
+      padding: 1.35rem 1.5rem;
+      border-radius: var(--radius);
+      background: var(--panel);
+      box-shadow: 0 4px 24px rgba(0,0,0,0.25), 0 0 0 1px rgba(255,255,255,0.05) inset;
+    }
+    .panel h2 {
+      margin: 0 0 0.65rem 0;
+      font-size: 1.05rem;
+      font-weight: 650;
+    }
+    .panel p { margin: 0; line-height: 1.55; color: var(--muted); font-size: 0.9rem; }
+    .panel p + p { margin-top: 0.65rem; }
+    .panel a { color: var(--accent); }
+    .wait { padding: 2rem; text-align: center; color: var(--muted); font-size: 0.9rem; }
+    .banner {
+      display: none;
+      padding: 0.55rem 0.85rem;
+      border-radius: 8px;
+      font-size: 0.875rem;
+      margin-bottom: 1rem;
+    }
+    .banner.visible { display: block; }
+    .banner-err {
+      background: rgba(245, 155, 139, 0.12);
+      color: var(--err);
+      border: 1px solid rgba(245, 155, 139, 0.25);
+    }
+    .banner-ok {
+      background: rgba(139, 228, 200, 0.1);
+      color: var(--ok);
+      border: 1px solid rgba(139, 228, 200, 0.22);
+    }
+    #users-status {
+      min-height: 1.25rem;
+      font-size: 0.85rem;
+      color: var(--muted);
+      margin-bottom: 0.5rem;
+    }
+    .form-grid {
+      display: grid;
+      gap: 0.85rem;
+      max-width: 22rem;
+    }
+    .form-grid label {
+      display: block;
+      font-size: 0.78rem;
+      color: var(--muted);
+      margin-bottom: 0.3rem;
+    }
+    .form-grid input,
+    .form-grid select {
+      width: 100%;
+      padding: 0.5rem 0.6rem;
+      border-radius: 8px;
+      border: 1px solid rgba(255,255,255,0.12);
+      background: rgba(0,0,0,0.2);
+      color: var(--text);
+      font-size: 0.9rem;
+    }
+    .btn-primary {
+      padding: 0.55rem 1.1rem;
+      border: none;
+      border-radius: 8px;
+      background: var(--accent);
+      color: #0a0c10;
+      font-weight: 600;
+      font-size: 0.9rem;
+      cursor: pointer;
+      width: fit-content;
+    }
+    .btn-primary:disabled { opacity: 0.5; cursor: not-allowed; }
+    .btn-sm {
+      padding: 0.3rem 0.55rem;
+      font-size: 0.75rem;
+      border-radius: 6px;
+      border: 1px solid rgba(255,255,255,0.14);
+      background: rgba(0,0,0,0.15);
+      color: var(--text);
+      cursor: pointer;
+    }
+    .btn-sm:hover:not(:disabled) { border-color: var(--accent); color: var(--accent); }
+    .btn-sm:disabled { opacity: 0.4; cursor: not-allowed; }
+    .btn-warn:hover:not(:disabled) { border-color: var(--err); color: var(--err); }
+    .table-wrap { overflow-x: auto; }
+    .table-wrap.loading { opacity: 0.55; pointer-events: none; }
+    table.users {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.875rem;
+    }
+    table.users th,
+    table.users td {
+      text-align: left;
+      padding: 0.55rem 0.65rem;
+      border-bottom: 1px solid rgba(255,255,255,0.06);
+    }
+    table.users th {
+      color: var(--muted);
+      font-weight: 600;
+      font-size: 0.72rem;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+    }
+    table.users tr:hover td { background: rgba(255,255,255,0.02); }
+    .td-actions { white-space: nowrap; }
+    .td-actions .role-sel {
+      padding: 0.25rem 0.4rem;
+      font-size: 0.75rem;
+      border-radius: 6px;
+      border: 1px solid rgba(255,255,255,0.12);
+      background: rgba(0,0,0,0.2);
+      color: var(--text);
+      margin-right: 0.35rem;
+      vertical-align: middle;
+    }
+    .status-on { color: var(--ok); font-weight: 500; }
+    .status-off { color: var(--err); font-weight: 500; }
+    table.users .badge-role {
+      font-size: 0.7rem;
+    }
+    .empty-cell {
+      color: var(--muted);
+      font-size: 0.875rem;
+      padding: 0.85rem 0.65rem !important;
+    }
+    .poll-meta {
+      font-size: 0.8rem;
+      color: var(--muted);
+      line-height: 1.45;
+      margin: 0 0 0.5rem 0;
+    }
+    .poll-meta strong { color: var(--text); font-weight: 600; }
+    #panel-live[aria-busy="true"] .live-kv { opacity: 0.65; }
+    .field-err {
+      display: none;
+      margin: 0 0 0.5rem 0;
+      font-size: 0.82rem;
+      color: var(--err);
+    }
+    .field-err.visible { display: block; }
+    input.input-invalid,
+    select.input-invalid {
+      outline: 2px solid rgba(245, 155, 139, 0.55);
+      outline-offset: 1px;
+    }
+    .app-toast-host {
+      position: fixed;
+      right: 1rem;
+      bottom: 1rem;
+      z-index: 50;
+      display: flex;
+      flex-direction: column;
+      gap: 0.4rem;
+      align-items: flex-end;
+      pointer-events: none;
+      max-width: min(20rem, 92vw);
+    }
+    .app-toast {
+      pointer-events: none;
+      padding: 0.5rem 0.75rem;
+      border-radius: 10px;
+      font-size: 0.82rem;
+      line-height: 1.35;
+      box-shadow: 0 6px 20px rgba(0,0,0,0.35);
+      border: 1px solid rgba(255,255,255,0.1);
+      opacity: 0;
+      transform: translateY(6px);
+      transition: opacity 0.2s ease, transform 0.2s ease;
+    }
+    .app-toast-in { opacity: 1; transform: translateY(0); }
+    .app-toast-out { opacity: 0; transform: translateY(4px); }
+    .app-toast-neutral { background: var(--bar); color: var(--text); }
+    .app-toast-ok { background: rgba(22, 34, 30, 0.95); color: var(--ok); border-color: rgba(139, 228, 200, 0.25); }
+    .app-toast-err { background: rgba(40, 24, 22, 0.95); color: var(--err); border-color: rgba(245, 155, 139, 0.3); }
+  </style>
+</head>
+<body>
+  <p id="wait" class="wait">Checking session…</p>
+  <div id="shell" style="display:none">
+    <header>
+      <div class="header-brand">
+        <h1>tracklass</h1>
+        <p class="tagline">Signed-in</p>
+      </div>
+      <div class="header-user">
+        <span class="hi-label">Signed in as</span>
+        <span id="u-email" class="email"></span>
+        <span id="u-role" class="badge-role" aria-label="Your role"></span>
+      </div>
+      <button type="button" class="logout" id="btn-logout">Log out</button>
+    </header>
+    <main>
+      <div class="panel">
+        <h2>Overview</h2>
+        <p>Daily operations use the sections below (v1 JSON API). The legacy HTML dashboard (no login) remains at <a href="/">/</a> if you need it.</p>
+      </div>
+
+      <div class="panel" id="panel-change-password">
+        <h2>Change password</h2>
+        <p class="hint" style="margin-top:0">Requires your current password. On success, <strong>every</strong> signed-in session for this account is revoked — sign in again on each device.</p>
+        <p id="cp-err" class="field-err" role="alert" style="display:none"></p>
+        <form id="form-change-password" class="form-grid" style="max-width:28rem" novalidate autocomplete="off">
+          <div>
+            <label for="cp-current">Current password</label>
+            <input id="cp-current" type="password" autocomplete="current-password" required/>
+          </div>
+          <div>
+            <label for="cp-new">New password</label>
+            <input id="cp-new" type="password" autocomplete="new-password" required minlength="8"/>
+            <p class="hint" style="margin-top:0.25rem">At least 8 characters; must differ from the current password.</p>
+          </div>
+          <div>
+            <label for="cp-confirm">Confirm new password</label>
+            <input id="cp-confirm" type="password" autocomplete="new-password" required minlength="8"/>
+          </div>
+          <button type="submit" class="btn-primary" id="cp-submit">Update password</button>
+        </form>
+      </div>
+
+      <div id="panel-live" class="panel" aria-live="polite">
+        <h2>Live</h2>
+        <p class="poll-meta" id="poll-status-line">Loading live data…</p>
+        <p class="poll-meta">Auto-refresh: <strong>every 2.5s</strong> while this tab is open. <span id="live-last-updated"></span></p>
+        <p class="live-sub">Source: <code>GET /api/v1/poll</code>. Use <strong>Refresh now</strong> for an immediate pull.</p>
+        <div id="ops-err" class="banner banner-err" role="alert"></div>
+        <h3 class="live-sub" style="margin-top:0;font-weight:650;color:var(--text)">Room counts</h3>
+        <dl class="live-kv">
+          <dt>Entry</dt><dd id="live-entry">—</dd>
+          <dt>Exit</dt><dd id="live-exit">—</dd>
+          <dt>Stay</dt><dd id="live-stay">—</dd>
+        </dl>
+        <h3 class="live-sub" style="font-weight:650;color:var(--text)">Active class (live)</h3>
+        <dl class="live-kv">
+          <dt>Present</dt><dd id="live-class-present">—</dd>
+          <dt>Arrived</dt><dd id="live-class-arrived">—</dd>
+          <dt>Departed</dt><dd id="live-class-departed">—</dd>
+        </dl>
+        <h3 class="live-sub" style="font-weight:650;color:var(--text)">Session</h3>
+        <dl class="live-kv">
+          <dt>Active</dt><dd id="live-sess-active">—</dd>
+          <dt>Started</dt><dd id="live-sess-started">—</dd>
+          <dt>Linked to class</dt><dd id="live-sess-linked">—</dd>
+          <dt>Class id</dt><dd id="live-sess-class-id">—</dd>
+        </dl>
+        <h3 class="live-sub" style="font-weight:650;color:var(--text)">Camera / schedule</h3>
+        <dl class="live-kv">
+          <dt>POST age</dt><dd id="live-cam-age">—</dd>
+          <dt>Stale</dt><dd id="live-cam-stale">—</dd>
+          <dt>Schedule now</dt><dd id="live-sched-now">—</dd>
+          <dt>TZ</dt><dd id="live-sched-tz">—</dd>
+        </dl>
+        <div class="ops-row">
+          <button type="button" class="btn-primary" id="btn-refresh-live">Refresh now</button>
+        </div>
+      </div>
+
+      <div id="panel-classes" class="panel">
+        <h2>Classes</h2>
+        <p id="viewer-classes-note" class="viewer-note" style="display:none">Your role is view-only: you can see class cards but not create or delete them.</p>
+        <div id="classes-mutate">
+          <h3 style="margin:0 0 0.5rem 0;font-size:0.95rem;font-weight:650">Create class</h3>
+          <form id="form-create-class" class="form-grid" style="max-width:28rem" novalidate>
+            <p id="class-form-err" class="field-err" role="alert"></p>
+            <div>
+              <label for="class-name">Name</label>
+              <input id="class-name" type="text" required maxlength="200" autocomplete="off"/>
+            </div>
+            <div>
+              <label for="class-start">Start time</label>
+              <input id="class-start" type="text" placeholder="e.g. 2026-04-15T09:00" required maxlength="120" autocomplete="off"/>
+            </div>
+            <div>
+              <label for="class-end">End time</label>
+              <input id="class-end" type="text" placeholder="e.g. 2026-04-15T10:00" required maxlength="120" autocomplete="off"/>
+            </div>
+            <button type="submit" class="btn-primary" id="btn-create-class">Save class</button>
+          </form>
+          <p class="hint">Same format as the legacy dashboard (strings for start/end).</p>
+        </div>
+        <h3 style="margin:1.25rem 0 0.5rem 0;font-size:0.95rem;font-weight:650">Scheduled cards</h3>
+        <div id="classes-table-wrap" class="table-wrap">
+          <table class="users" aria-label="Class cards">
+            <thead>
+              <tr>
+                <th>Name</th>
+                <th>Start</th>
+                <th>End</th>
+                <th></th>
+              </tr>
+            </thead>
+            <tbody id="classes-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div id="panel-attendance" class="panel">
+        <h2>Attendance</h2>
+        <p id="viewer-att-note" class="viewer-note" style="display:none">View-only role: you cannot start or end attendance.</p>
+        <div id="attendance-mutate">
+          <p class="hint">Optional: pick a class card, then start to link the session. Uses <code>POST /api/v1/attendance</code>.</p>
+          <div class="form-grid" style="max-width:28rem">
+            <div>
+              <label for="att-class-pick">Class (optional)</label>
+              <select id="att-class-pick"></select>
+            </div>
+          </div>
+          <div class="ops-row">
+            <button type="button" class="btn-primary" id="btn-att-start">Start attendance</button>
+            <button type="button" class="btn-sm" id="btn-att-end">End attendance</button>
+          </div>
+        </div>
+      </div>
+
+      <div id="admin-users" class="panel" style="display:none" aria-hidden="true">
+        <h2>Users</h2>
+        <p style="margin-bottom:1rem">Manage accounts in the auth database. Passwords are never shown after creation.</p>
+        <div id="admin-err" class="banner banner-err" role="alert"></div>
+        <div id="admin-ok" class="banner banner-ok" role="status"></div>
+
+        <h3 style="margin-top:0.5rem;font-size:0.95rem;font-weight:650">Create user</h3>
+        <form id="form-create-user" class="form-grid" novalidate>
+          <p id="create-user-field-err" class="field-err" role="alert"></p>
+          <div>
+            <label for="new-email">Email</label>
+            <input id="new-email" type="email" autocomplete="off" required/>
+          </div>
+          <div>
+            <label for="new-password">Password</label>
+            <input id="new-password" type="password" autocomplete="new-password" required minlength="8"/>
+            <p class="hint" style="margin-top:0.25rem">At least 8 characters recommended.</p>
+          </div>
+          <div>
+            <label for="new-role">Role</label>
+            <select id="new-role">
+              <option value="viewer">viewer</option>
+              <option value="instructor" selected>instructor</option>
+              <option value="admin">admin</option>
+            </select>
+          </div>
+          <button type="submit" class="btn-primary" id="btn-create-user">Create user</button>
+        </form>
+
+        <h3 style="margin-top:1.75rem;font-size:0.95rem;font-weight:650">All users</h3>
+        <p id="users-status"></p>
+        <div id="users-table-wrap" class="table-wrap">
+          <table class="users" aria-label="Users">
+            <thead>
+              <tr>
+                <th>Email</th>
+                <th>Role</th>
+                <th>Status</th>
+                <th>Actions</th>
+              </tr>
+            </thead>
+            <tbody id="users-tbody"></tbody>
+          </table>
+        </div>
+
+        <h3 style="margin-top:1.75rem;font-size:0.95rem;font-weight:650">Audit log</h3>
+        <p class="hint">Read-only trail of logins, user changes, class/attendance actions. No passwords or token values stored.</p>
+        <p id="audit-status" class="hint"></p>
+        <div class="ops-row" style="margin-bottom:0.65rem">
+          <button type="button" class="btn-primary" id="btn-audit-refresh">Load audit log</button>
+        </div>
+        <div id="audit-table-wrap" class="table-wrap">
+          <table class="users" aria-label="Audit log">
+            <thead>
+              <tr>
+                <th>When</th>
+                <th>Actor</th>
+                <th>Action</th>
+                <th>Target</th>
+                <th>Details</th>
+              </tr>
+            </thead>
+            <tbody id="audit-tbody"></tbody>
+          </table>
+        </div>
+      </div>
+    </main>
+  </div>
+  <div id="app-toast-host" class="app-toast-host" aria-live="polite"></div>
+  <script src="/static/auth_ui.js"></script>
+  <script src="/static/app_admin.js"></script>
+  <script src="/static/app_ops.js"></script>
+  <script src="/static/account_password.js"></script>
+  <script>
+    (function () {
+      var wait = document.getElementById("wait");
+      var shell = document.getElementById("shell");
+      function showShell() {
+        wait.style.display = "none";
+        shell.style.display = "block";
+        var u = GVAuth.getUser();
+        document.getElementById("u-email").textContent = u.email || "—";
+        var role = (u.role && String(u.role)) || "—";
+        document.getElementById("u-role").textContent = role;
+        var isAdmin = String(u.role || "").toLowerCase() === "admin";
+        var adminBlk = document.getElementById("admin-users");
+        if (adminBlk) {
+          adminBlk.style.display = isAdmin ? "block" : "none";
+          adminBlk.setAttribute("aria-hidden", isAdmin ? "false" : "true");
+        }
+        if (isAdmin && typeof GVAppAdmin !== "undefined") {
+          GVAppAdmin.init();
+        }
+        if (typeof GVAppOps !== "undefined") {
+          GVAppOps.init();
+        }
+        if (typeof GVAccountPassword !== "undefined") {
+          GVAccountPassword.init();
+        }
+      }
+      GVAuth.ensureAuthenticated().then(function (ok) {
+        if (ok) showShell();
+      });
+      document.getElementById("btn-logout").addEventListener("click", function () {
+        GVAuth.logout();
+      });
+    })();
+  </script>
+</body>
+</html>
